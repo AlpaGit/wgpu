@@ -28,6 +28,24 @@ pub trait DynDevice: DynResource {
     unsafe fn destroy_buffer(&self, buffer: Box<dyn DynBuffer>);
     /// Dynamic version of [Device::add_raw_buffer]
     unsafe fn add_raw_buffer(&self, buffer: &dyn DynBuffer);
+    /// Dynamic version of [Device::buffer_gpu_address]
+    unsafe fn buffer_gpu_address(&self, buffer: &dyn DynBuffer) -> Option<u64>;
+    /// Dynamic version of [Device::async_compute_queue_info]
+    fn async_compute_queue_info(&self) -> Option<wgt::AsyncComputeQueueInfo>;
+    /// Dynamic version of [Device::submit_async_compute]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn submit_async_compute(
+        &self,
+        graphics_queue: &dyn DynQueue,
+        pipeline: &dyn DynComputePipeline,
+        layout: &dyn DynPipelineLayout,
+        bind_groups: &[&dyn DynBindGroup],
+        workgroups: [u32; 3],
+        wait_graphics: bool,
+        signal_graphics: bool,
+    ) -> Result<u64, DeviceError>;
+    /// Dynamic version of [Device::wait_async_compute_value]
+    unsafe fn wait_async_compute_value(&self, value: u64) -> Result<(), DeviceError>;
 
     /// Dynamic version of [Device::map_buffer]
     unsafe fn map_buffer(
@@ -247,6 +265,47 @@ impl<D: Device + DynResource> DynDevice for D {
     unsafe fn add_raw_buffer(&self, buffer: &dyn DynBuffer) {
         let buffer = buffer.expect_downcast_ref();
         unsafe { D::add_raw_buffer(self, buffer) };
+    }
+    unsafe fn buffer_gpu_address(&self, buffer: &dyn DynBuffer) -> Option<u64> {
+        let buffer = buffer.expect_downcast_ref();
+        unsafe { D::buffer_gpu_address(self, buffer) }
+    }
+    fn async_compute_queue_info(&self) -> Option<wgt::AsyncComputeQueueInfo> {
+        D::async_compute_queue_info(self)
+    }
+    unsafe fn submit_async_compute(
+        &self,
+        graphics_queue: &dyn DynQueue,
+        pipeline: &dyn DynComputePipeline,
+        layout: &dyn DynPipelineLayout,
+        bind_groups: &[&dyn DynBindGroup],
+        workgroups: [u32; 3],
+        wait_graphics: bool,
+        signal_graphics: bool,
+    ) -> Result<u64, DeviceError> {
+        let graphics_queue = graphics_queue.expect_downcast_ref();
+        let pipeline = pipeline.expect_downcast_ref();
+        let layout = layout.expect_downcast_ref();
+        let mut typed_groups: Vec<&<D::A as Api>::BindGroup> =
+            Vec::with_capacity(bind_groups.len());
+        for bg in bind_groups {
+            typed_groups.push(bg.expect_downcast_ref());
+        }
+        unsafe {
+            D::submit_async_compute(
+                self,
+                graphics_queue,
+                pipeline,
+                layout,
+                &typed_groups,
+                workgroups,
+                wait_graphics,
+                signal_graphics,
+            )
+        }
+    }
+    unsafe fn wait_async_compute_value(&self, value: u64) -> Result<(), DeviceError> {
+        unsafe { D::wait_async_compute_value(self, value) }
     }
 
     unsafe fn map_buffer(

@@ -978,6 +978,50 @@ pub trait Device: WasmNotSendSync {
     /// A hook for when a wgpu-core buffer is created from a raw wgpu-hal buffer.
     unsafe fn add_raw_buffer(&self, buffer: &<Self::A as Api>::Buffer);
 
+    /// Returns the native GPU virtual address (BDA / `ID3D12Resource::GetGPUVirtualAddress`)
+    /// for `buffer`, if supported by this backend.
+    ///
+    /// # Safety
+    /// - `buffer` must have been created by `self` and not yet destroyed.
+    unsafe fn buffer_gpu_address(&self, _buffer: &<Self::A as Api>::Buffer) -> Option<u64> {
+        None
+    }
+
+    /// Returns hardware Async Compute queue information if this device opened a dedicated
+    /// compute queue alongside its primary graphics queue.
+    fn async_compute_queue_info(&self) -> Option<wgt::AsyncComputeQueueInfo> {
+        None
+    }
+
+    /// Submits a compute dispatch directly onto the device's dedicated Async Compute queue,
+    /// optionally synchronizing with `graphics_queue` on the GPU via native fences / timeline
+    /// semaphores with zero CPU stalls.
+    ///
+    /// # Safety
+    /// All handles must belong to `self` and remain alive until the returned timeline value
+    /// completes on the GPU.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn submit_async_compute(
+        &self,
+        _graphics_queue: &<Self::A as Api>::Queue,
+        _pipeline: &<Self::A as Api>::ComputePipeline,
+        _layout: &<Self::A as Api>::PipelineLayout,
+        _bind_groups: &[&<Self::A as Api>::BindGroup],
+        _workgroups: [u32; 3],
+        _wait_graphics: bool,
+        _signal_graphics: bool,
+    ) -> Result<u64, DeviceError> {
+        Err(DeviceError::Unexpected)
+    }
+
+    /// Blocks the CPU until the specified Async Compute timeline value has completed.
+    ///
+    /// # Safety
+    /// `self` must still be valid.
+    unsafe fn wait_async_compute_value(&self, _value: u64) -> Result<(), DeviceError> {
+        Ok(())
+    }
+
     /// Return a pointer to CPU memory mapping the contents of `buffer`.
     ///
     /// Buffer mappings are persistent: the buffer may remain mapped on the CPU

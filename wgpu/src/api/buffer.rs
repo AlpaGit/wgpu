@@ -359,6 +359,12 @@ impl Buffer {
         self.inner.usage()
     }
 
+    /// Returns the native 64-bit GPU virtual address (`GetGPUVirtualAddress` on DX12,
+    /// `vkGetBufferDeviceAddress` on Vulkan) when supported by the active backend.
+    pub fn gpu_address(&self) -> Option<u64> {
+        self.inner.gpu_address()
+    }
+
     /// Map the buffer to host (CPU) memory, making it available for reading or writing via
     /// [`get_mapped_range()`](Self::get_mapped_range). The buffer becomes accessible once the
     /// `callback` is invoked with [`Ok`].

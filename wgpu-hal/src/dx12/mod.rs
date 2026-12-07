@@ -451,9 +451,32 @@ struct DeviceShared {
 unsafe impl Send for DeviceShared {}
 unsafe impl Sync for DeviceShared {}
 
+struct AsyncComputeSlot {
+    allocator: Direct3D12::ID3D12CommandAllocator,
+    list: Direct3D12::ID3D12GraphicsCommandList,
+    fence_value: u64,
+}
+
+struct AsyncComputeRing {
+    slots: [AsyncComputeSlot; 4],
+    cursor: usize,
+}
+
+struct AsyncComputeState {
+    queue: Direct3D12::ID3D12CommandQueue,
+    sync_fence: Direct3D12::ID3D12Fence,
+    next_fence_value: AtomicU64,
+    idle_event: Event,
+    ring: Mutex<AsyncComputeRing>,
+}
+
+unsafe impl Send for AsyncComputeState {}
+unsafe impl Sync for AsyncComputeState {}
+
 pub struct Device {
     raw: Direct3D12::ID3D12Device,
     present_queue: Direct3D12::ID3D12CommandQueue,
+    async_compute: Option<AsyncComputeState>,
     idler: Idler,
     features: wgt::Features,
     shared: Arc<DeviceShared>,

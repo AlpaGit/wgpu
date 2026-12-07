@@ -472,6 +472,53 @@ impl Device {
     pub fn adapter_info(&self) -> wgt::AdapterInfo {
         self.adapter.get_info()
     }
+
+    pub fn async_compute_queue_info(&self) -> Option<wgt::AsyncComputeQueueInfo> {
+        self.raw().async_compute_queue_info()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_async_compute(
+        &self,
+        queue: &Arc<Queue>,
+        pipeline: &Arc<pipeline::ComputePipeline>,
+        bind_groups: &[&Arc<BindGroup>],
+        workgroups: [u32; 3],
+        wait_graphics: bool,
+        signal_graphics: bool,
+    ) -> Result<u64, String> {
+        let snatch_guard = self.snatchable_lock.read();
+        let raw_pipeline = pipeline.raw().map_err(|e| alloc::format!("{e}"))?;
+        let layout = pipeline.layout().map_err(|e| alloc::format!("{e}"))?;
+        let raw_layout = layout.raw().map_err(|e| alloc::format!("{e}"))?;
+        let mut raw_bgs: Vec<&dyn hal::DynBindGroup> = Vec::with_capacity(bind_groups.len());
+        for bg in bind_groups {
+            raw_bgs.push(bg.try_raw(&snatch_guard).map_err(|e| alloc::format!("{e}"))?);
+        }
+        // SAFETY: All resources are kept alive by their Arc handles and verified valid under `snatch_guard`.
+        unsafe {
+            self.raw()
+                .submit_async_compute(
+                    queue.raw(),
+                    raw_pipeline,
+                    raw_layout,
+                    &raw_bgs,
+                    workgroups,
+                    wait_graphics,
+                    signal_graphics,
+                )
+                .map_err(|e| alloc::format!("{e:?}"))
+        }
+    }
+
+    pub fn wait_async_compute(&self, timeline_value: u64) -> Result<(), String> {
+        // SAFETY: `self` is alive.
+        unsafe {
+            self.raw()
+                .wait_async_compute_value(timeline_value)
+                .map_err(|e| alloc::format!("{e:?}"))
+        }
+    }
 }
 
 impl Device {

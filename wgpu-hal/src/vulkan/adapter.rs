@@ -1574,13 +1574,20 @@ impl PhysicalDeviceProperties {
             extensions.push(khr::draw_indirect_count::NAME);
         }
 
+        // Optional `VK_KHR_buffer_device_address` for GPU virtual addresses (`Buffer::gpu_address`).
+        if self.supports_extension(khr::buffer_device_address::NAME) {
+            extensions.push(khr::buffer_device_address::NAME);
+        }
+
         // Require `VK_KHR_deferred_host_operations`, `VK_KHR_acceleration_structure` `VK_KHR_buffer_device_address` (for acceleration structures) if either `EXPERIMENTAL_RAY_QUERY` or `EXPERIMENTAL_RAY_TRACING_PIPELINES` were requested.
         if requested_features
             .intersects(wgt::Features::EXPERIMENTAL_RAY_QUERY | RAY_TRACING_PIPELINE_FEATURES)
         {
             extensions.push(khr::deferred_host_operations::NAME);
             extensions.push(khr::acceleration_structure::NAME);
-            extensions.push(khr::buffer_device_address::NAME);
+            if !extensions.contains(&khr::buffer_device_address::NAME) {
+                extensions.push(khr::buffer_device_address::NAME);
+            }
         }
 
         // Require `VK_KHR_ray_query` if `EXPERIMENTAL_RAY_QUERY` was requested
@@ -2879,6 +2886,34 @@ impl super::Adapter {
         family_index: u32,
         queue_index: u32,
     ) -> Result<crate::OpenDevice<super::Api>, crate::DeviceError> {
+        unsafe {
+            self.device_from_raw_with_async_compute(
+                raw_device,
+                drop_callback,
+                enabled_extensions,
+                features,
+                limits,
+                memory_hints,
+                family_index,
+                queue_index,
+                None,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn device_from_raw_with_async_compute(
+        &self,
+        raw_device: ash::Device,
+        drop_callback: Option<crate::DropCallback>,
+        enabled_extensions: &[&'static CStr],
+        features: wgt::Features,
+        limits: &wgt::Limits,
+        memory_hints: &wgt::MemoryHints,
+        family_index: u32,
+        queue_index: u32,
+        async_compute_family_index: Option<u32>,
+    ) -> Result<crate::OpenDevice<super::Api>, crate::DeviceError> {
         let mem_properties = {
             profiling::scope!("vkGetPhysicalDeviceMemoryProperties");
             unsafe {
@@ -2932,6 +2967,15 @@ impl super::Adapter {
         } else {
             None
         };
+        let buffer_device_address_fn =
+            if enabled_extensions.contains(&khr::buffer_device_address::NAME) {
+                Some(khr::buffer_device_address::Device::new(
+                    &self.instance.raw,
+                    &raw_device,
+                ))
+            } else {
+                None
+            };
         let ray_tracing_fns = if enabled_extensions.contains(&khr::acceleration_structure::NAME)
             && enabled_extensions.contains(&khr::buffer_device_address::NAME)
         {
@@ -3245,9 +3289,67 @@ impl super::Adapter {
                 .map_err(super::map_host_device_oom_err)?
         };
 
+        let async_compute = if let (Some(cf), Some(_)) =
+            (async_compute_family_index, timeline_semaphore_fn.as_ref())
+        {
+            let ac_queue = unsafe { raw_device.get_device_queue(cf, 0) };
+            let mut sem_type_info = vk::SemaphoreTypeCreateInfo::default()
+                .semaphore_type(vk::SemaphoreType::TIMELINE)
+                .initial_value(0);
+            let sem_info = vk::SemaphoreCreateInfo::default().push_next(&mut sem_type_info);
+            let timeline_semaphore = unsafe { raw_device.create_semaphore(&sem_info, None) }.ok();
+            let pool_info = vk::CommandPoolCreateInfo::default()
+                .queue_family_index(cf)
+                .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
+            let command_pool = unsafe { raw_device.create_command_pool(&pool_info, None) }.ok();
+            match (timeline_semaphore, command_pool) {
+                (Some(sem), Some(pool)) => {
+                    let alloc_info = vk::CommandBufferAllocateInfo::default()
+                        .command_pool(pool)
+                        .level(vk::CommandBufferLevel::PRIMARY)
+                        .command_buffer_count(4);
+                    let bufs = unsafe { raw_device.allocate_command_buffers(&alloc_info) }.ok();
+                    if let Some(bufs) = bufs.filter(|b| b.len() == 4) {
+                        let slots = [
+                            super::AsyncComputeSlot { cmd_buf: bufs[0], timeline_value: 0 },
+                            super::AsyncComputeSlot { cmd_buf: bufs[1], timeline_value: 0 },
+                            super::AsyncComputeSlot { cmd_buf: bufs[2], timeline_value: 0 },
+                            super::AsyncComputeSlot { cmd_buf: bufs[3], timeline_value: 0 },
+                        ];
+                        Some(super::AsyncComputeState {
+                            queue: ac_queue,
+                            family_index: cf,
+                            timeline_semaphore: sem,
+                            next_value: core::sync::atomic::AtomicU64::new(0),
+                            command_pool: pool,
+                            ring: Mutex::new(super::AsyncComputeRing { slots, cursor: 0 }),
+                        })
+                    } else {
+                        unsafe {
+                            raw_device.destroy_command_pool(pool, None);
+                            raw_device.destroy_semaphore(sem, None);
+                        }
+                        None
+                    }
+                }
+                (sem, pool) => {
+                    if let Some(p) = pool {
+                        unsafe { raw_device.destroy_command_pool(p, None) };
+                    }
+                    if let Some(s) = sem {
+                        unsafe { raw_device.destroy_semaphore(s, None) };
+                    }
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         let shared = Arc::new(super::DeviceShared {
             raw: raw_device,
             family_index,
+            async_compute_family_index: async_compute.as_ref().map(|ac| ac.family_index),
             queue_flags,
             queue_index,
             raw_queue,
@@ -3258,6 +3360,7 @@ impl super::Adapter {
             extension_fns: super::DeviceExtensionFunctions {
                 debug_utils: debug_utils_fn,
                 draw_indirect_count: indirect_count_fn,
+                buffer_device_address: buffer_device_address_fn,
                 timeline_semaphore: timeline_semaphore_fn,
                 ray_tracing: ray_tracing_fns,
                 ray_tracing_pipelines: ray_tracing_pipeline_fns,
@@ -3326,6 +3429,7 @@ impl super::Adapter {
             #[cfg(feature = "renderdoc")]
             render_doc: Default::default(),
             counters: Default::default(),
+            async_compute,
         };
 
         Ok(crate::OpenDevice { device, queue })
@@ -3350,9 +3454,32 @@ impl super::Adapter {
         let mut enabled_phd_features = self.physical_device_features(&enabled_extensions, features);
 
         let default_family_index = 0;
+        let queue_families = unsafe {
+            self.instance
+                .raw
+                .get_physical_device_queue_family_properties(self.raw)
+        };
+        let async_compute_family_index = queue_families
+            .iter()
+            .enumerate()
+            .find(|(idx, props)| {
+                *idx as u32 != default_family_index
+                    && props.queue_count > 0
+                    && props.queue_flags.contains(vk::QueueFlags::COMPUTE)
+                    && !props.queue_flags.contains(vk::QueueFlags::GRAPHICS)
+            })
+            .map(|(idx, _)| idx as u32);
+
         let mut family_infos = vec![vk::DeviceQueueCreateInfo::default()
             .queue_family_index(default_family_index)
             .queue_priorities(&[1.0])];
+        if let Some(ac_family) = async_compute_family_index {
+            family_infos.push(
+                vk::DeviceQueueCreateInfo::default()
+                    .queue_family_index(ac_family)
+                    .queue_priorities(&[1.0]),
+            );
+        }
 
         let mut pre_info = vk::DeviceCreateInfo::default();
 
@@ -3399,7 +3526,7 @@ impl super::Adapter {
         }
 
         unsafe {
-            self.device_from_raw(
+            self.device_from_raw_with_async_compute(
                 raw_device,
                 None,
                 &enabled_extensions,
@@ -3408,6 +3535,7 @@ impl super::Adapter {
                 memory_hints,
                 family_infos[0].queue_family_index,
                 0,
+                async_compute_family_index,
             )
         }
     }

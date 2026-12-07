@@ -202,9 +202,12 @@ impl super::Device {
             )
         };
 
+        let async_compute = Self::try_create_async_compute(&raw);
+
         Ok(super::Device {
             raw: raw.clone(),
             present_queue,
+            async_compute,
             idler: super::Idler { fence: idle_fence },
             features,
             shared: Arc::new(shared),
@@ -228,6 +231,54 @@ impl super::Device {
             shader_cache: Default::default(),
             counters: Default::default(),
             limits: limits.clone(),
+        })
+    }
+
+    fn try_create_async_compute(
+        raw: &Direct3D12::ID3D12Device,
+    ) -> Option<super::AsyncComputeState> {
+        let queue: Direct3D12::ID3D12CommandQueue = unsafe {
+            raw.CreateCommandQueue(&Direct3D12::D3D12_COMMAND_QUEUE_DESC {
+                Type: Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                Priority: Direct3D12::D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0,
+                Flags: Direct3D12::D3D12_COMMAND_QUEUE_FLAG_NONE,
+                NodeMask: 0,
+            })
+        }
+        .ok()?;
+        let sync_fence: Direct3D12::ID3D12Fence =
+            unsafe { raw.CreateFence(0, Direct3D12::D3D12_FENCE_FLAG_NONE) }.ok()?;
+        let idle_event = Event::create(false, false).ok()?;
+
+        let mut slots_vec = Vec::with_capacity(4);
+        for _ in 0..4 {
+            let allocator: Direct3D12::ID3D12CommandAllocator = unsafe {
+                raw.CreateCommandAllocator(Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE)
+            }
+            .ok()?;
+            let list: Direct3D12::ID3D12GraphicsCommandList = unsafe {
+                raw.CreateCommandList(
+                    0,
+                    Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                    &allocator,
+                    None,
+                )
+            }
+            .ok()?;
+            unsafe { list.Close() }.ok()?;
+            slots_vec.push(super::AsyncComputeSlot {
+                allocator,
+                list,
+                fence_value: 0,
+            });
+        }
+        let slots: [super::AsyncComputeSlot; 4] = slots_vec.try_into().ok()?;
+        Some(super::AsyncComputeState {
+            queue,
+            sync_fence,
+            next_fence_value: core::sync::atomic::AtomicU64::new(0),
+            idle_event,
+            ring: Mutex::new(super::AsyncComputeRing { slots, cursor: 0 }),
         })
     }
 
@@ -569,6 +620,150 @@ impl crate::Device for super::Device {
 
     unsafe fn add_raw_buffer(&self, _buffer: &super::Buffer) {
         self.counters.buffers.add(1);
+    }
+
+    unsafe fn buffer_gpu_address(&self, buffer: &super::Buffer) -> Option<u64> {
+        let addr = unsafe { buffer.resource.GetGPUVirtualAddress() };
+        (addr != 0).then_some(addr)
+    }
+
+    fn async_compute_queue_info(&self) -> Option<wgt::AsyncComputeQueueInfo> {
+        self.async_compute.as_ref().map(|_| wgt::AsyncComputeQueueInfo {
+            dedicated: true,
+            family_index: Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE.0 as u32,
+        })
+    }
+
+    unsafe fn submit_async_compute(
+        &self,
+        graphics_queue: &super::Queue,
+        pipeline: &super::ComputePipeline,
+        layout: &super::PipelineLayout,
+        bind_groups: &[&super::BindGroup],
+        workgroups: [u32; 3],
+        wait_graphics: bool,
+        signal_graphics: bool,
+    ) -> Result<u64, crate::DeviceError> {
+        use core::sync::atomic::Ordering;
+        let ac = self.async_compute.as_ref().ok_or(crate::DeviceError::Unexpected)?;
+        let mut ring = ac.ring.lock();
+        let slot_idx = ring.cursor % ring.slots.len();
+        ring.cursor = ring.cursor.wrapping_add(1);
+        let slot = &mut ring.slots[slot_idx];
+
+        // Wait only if this ring slot's prior submission has not finished yet.
+        if slot.fence_value > 0 {
+            let completed = unsafe { ac.sync_fence.GetCompletedValue() };
+            if completed == !0 {
+                return Err(crate::DeviceError::Lost);
+            }
+            if completed < slot.fence_value {
+                unsafe {
+                    ac.sync_fence
+                        .SetEventOnCompletion(slot.fence_value, ac.idle_event.0)
+                }
+                .into_device_result("Async compute slot fence wait")?;
+                unsafe {
+                    Threading::WaitForSingleObject(ac.idle_event.0, Threading::INFINITE);
+                }
+            }
+        }
+
+        unsafe { slot.allocator.Reset() }.into_device_result("Async compute allocator reset")?;
+        unsafe { slot.list.Reset(&slot.allocator, Some(&pipeline.raw)) }
+            .into_device_result("Async compute list reset")?;
+
+        unsafe {
+            slot.list.SetDescriptorHeaps(&[
+                Some(self.shared.heap_views.raw.clone()),
+                Some(self.shared.sampler_heap.heap().clone()),
+            ]);
+            slot.list
+                .SetComputeRootSignature(pipeline.layout.signature.as_ref());
+            if let Some(root_idx) = pipeline.layout.sampler_heap_root_index {
+                slot.list.SetComputeRootDescriptorTable(
+                    root_idx,
+                    self.shared.sampler_heap.gpu_descriptor_table(),
+                );
+            }
+            if let Some(sc) = pipeline.layout.special_constants.as_ref() {
+                slot.list
+                    .SetComputeRoot32BitConstant(sc.root_index, workgroups[0], 0);
+                slot.list
+                    .SetComputeRoot32BitConstant(sc.root_index, workgroups[1], 1);
+                slot.list
+                    .SetComputeRoot32BitConstant(sc.root_index, workgroups[2], 2);
+            }
+            for (group_idx, bg) in bind_groups.iter().enumerate() {
+                if let Some(Some(info)) = layout.bind_group_infos.get(group_idx) {
+                    let root_index = info.base_root_index;
+                    if info.tables.contains(super::TableTypes::SRV_CBV_UAV) {
+                        if let Some(views) = bg.handle_views {
+                            slot.list
+                                .SetComputeRootDescriptorTable(root_index, views.gpu);
+                        }
+                    }
+                }
+            }
+            slot.list
+                .Dispatch(workgroups[0], workgroups[1], workgroups[2]);
+            // Global UAV barrier ensures compute writes are visible to subsequent work.
+            let uav_barrier = Direct3D12::D3D12_RESOURCE_BARRIER {
+                Type: Direct3D12::D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                Flags: Direct3D12::D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: Direct3D12::D3D12_RESOURCE_BARRIER_0 {
+                    UAV: core::mem::ManuallyDrop::new(Direct3D12::D3D12_RESOURCE_UAV_BARRIER {
+                        pResource: core::mem::ManuallyDrop::new(None),
+                    }),
+                },
+            };
+            slot.list.ResourceBarrier(&[uav_barrier]);
+            slot.list.Close().into_device_result("Async compute list close")?;
+        }
+
+        if wait_graphics {
+            let v_wait = ac.next_fence_value.fetch_add(1, Ordering::AcqRel) + 1;
+            unsafe { graphics_queue.as_raw().Signal(&ac.sync_fence, v_wait) }
+                .into_device_result("Graphics->AsyncCompute signal")?;
+            unsafe { ac.queue.Wait(&ac.sync_fence, v_wait) }
+                .into_device_result("AsyncCompute wait on graphics")?;
+        }
+
+        let cmd_list: Direct3D12::ID3D12CommandList = slot.list.clone().into();
+        unsafe { ac.queue.ExecuteCommandLists(&[Some(cmd_list)]) };
+
+        let v_done = ac.next_fence_value.fetch_add(1, Ordering::AcqRel) + 1;
+        unsafe { ac.queue.Signal(&ac.sync_fence, v_done) }
+            .into_device_result("AsyncCompute signal done")?;
+        slot.fence_value = v_done;
+
+        if signal_graphics {
+            graphics_queue.add_wait_fence(ac.sync_fence.clone(), v_done);
+        }
+
+        Ok(v_done)
+    }
+
+    unsafe fn wait_async_compute_value(&self, value: u64) -> Result<(), crate::DeviceError> {
+        let Some(ac) = self.async_compute.as_ref() else {
+            return Ok(());
+        };
+        if value == 0 {
+            return Ok(());
+        }
+        let completed = unsafe { ac.sync_fence.GetCompletedValue() };
+        if completed == !0 {
+            return Err(crate::DeviceError::Lost);
+        }
+        if completed < value {
+            let event = Event::create(false, false)?;
+            unsafe { ac.sync_fence.SetEventOnCompletion(value, event.0) }
+                .into_device_result("Wait async compute value")?;
+            unsafe {
+                Threading::WaitForSingleObject(event.0, Threading::INFINITE);
+            }
+        }
+        Ok(())
     }
 
     unsafe fn map_buffer(

@@ -131,6 +131,44 @@ impl Device {
         self.inner.limits()
     }
 
+    /// Returns hardware Async Compute queue information if this device opened a dedicated
+    /// compute queue (`D3D12_COMMAND_LIST_TYPE_COMPUTE` on DX12 or `COMPUTE && !GRAPHICS`
+    /// queue family on Vulkan).
+    #[must_use]
+    pub fn async_compute_queue_info(&self) -> Option<wgt::AsyncComputeQueueInfo> {
+        self.inner.async_compute_queue_info()
+    }
+
+    /// Dispatches a compute pipeline directly onto the device's dedicated hardware Async Compute
+    /// queue, synchronized on the GPU with `queue` via native DX12 fences or Vulkan timeline
+    /// semaphores.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_async_compute(
+        &self,
+        queue: &Queue,
+        pipeline: &ComputePipeline,
+        bind_groups: &[&BindGroup],
+        workgroups: [u32; 3],
+        wait_graphics: bool,
+        signal_graphics: bool,
+    ) -> Result<u64, alloc::string::String> {
+        let inner_bgs: alloc::vec::Vec<&dispatch::DispatchBindGroup> =
+            bind_groups.iter().map(|bg| &bg.inner).collect();
+        self.inner.submit_async_compute(
+            &queue.inner,
+            &pipeline.inner,
+            &inner_bgs,
+            workgroups,
+            wait_graphics,
+            signal_graphics,
+        )
+    }
+
+    /// Blocks the CPU until the specified Async Compute timeline value has completed.
+    pub fn wait_async_compute(&self, timeline_value: u64) -> Result<(), alloc::string::String> {
+        self.inner.wait_async_compute(timeline_value)
+    }
+
     /// Returns whether this adapter may present to the passed surface.
     pub fn is_surface_supported(&self, surface: &Surface<'_>) -> bool {
         self.inner.is_surface_supported(&surface.inner)

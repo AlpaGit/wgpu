@@ -7,6 +7,17 @@ use crate::ConstDefault;
 #[cfg(any(feature = "serde", test))]
 use serde::{Deserialize, Serialize};
 
+/// Metadata describing a device's dedicated hardware Async Compute queue.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct AsyncComputeQueueInfo {
+    /// True when backed by a dedicated hardware compute queue (`D3D12_COMMAND_LIST_TYPE_COMPUTE`
+    /// on DX12 or a `COMPUTE && !GRAPHICS` queue family on Vulkan).
+    pub dedicated: bool,
+    /// Queue family index (Vulkan) or `D3D12_COMMAND_LIST_TYPE_COMPUTE` (`2`) on DX12.
+    pub family_index: u32,
+}
+
 /// Describes a [`Queue`](../wgpu/struct.Queue.html).
 ///
 /// Corresponds to [WebGPU `GPUQueueDescriptor`](

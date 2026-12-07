@@ -1060,6 +1060,9 @@ impl crate::Device for super::Device {
         desc: &crate::BufferDescriptor,
     ) -> Result<(super::Buffer, wgt::BufferAddress), crate::DeviceError> {
         let mut usage = conv::map_buffer_usage(desc.usage);
+        if self.shared.extension_fns.buffer_device_address.is_some() {
+            usage |= vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+        }
         if desc.usage.contains(wgt::BufferUses::INDIRECT)
             && self
                 .shared
@@ -1069,10 +1072,21 @@ impl crate::Device for super::Device {
             // `vkCmdTraceRaysIndirectKHR` takes the address of the indirect buffer.
             usage |= vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
         }
-        let vk_info = vk::BufferCreateInfo::default()
+        let concurrent_families = self
+            .shared
+            .async_compute_family_index
+            .filter(|&cf| cf != self.shared.family_index)
+            .map(|cf| [self.shared.family_index, cf]);
+        let mut vk_info = vk::BufferCreateInfo::default()
             .size(desc.size)
-            .usage(usage)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+            .usage(usage);
+        vk_info = if let Some(ref families) = concurrent_families {
+            vk_info
+                .sharing_mode(vk::SharingMode::CONCURRENT)
+                .queue_family_indices(families)
+        } else {
+            vk_info.sharing_mode(vk::SharingMode::EXCLUSIVE)
+        };
 
         let raw = unsafe {
             self.shared
@@ -1198,6 +1212,187 @@ impl crate::Device for super::Device {
 
     unsafe fn add_raw_buffer(&self, _buffer: &super::Buffer) {
         self.counters.buffers.add(1);
+    }
+
+    unsafe fn buffer_gpu_address(&self, buffer: &super::Buffer) -> Option<u64> {
+        let bda = self.shared.extension_fns.buffer_device_address.as_ref()?;
+        let info = vk::BufferDeviceAddressInfo::default().buffer(buffer.raw);
+        let addr = unsafe { bda.get_buffer_device_address(&info) };
+        (addr != 0).then_some(addr)
+    }
+
+    fn async_compute_queue_info(&self) -> Option<wgt::AsyncComputeQueueInfo> {
+        self.async_compute.as_ref().map(|ac| wgt::AsyncComputeQueueInfo {
+            dedicated: true,
+            family_index: ac.family_index,
+        })
+    }
+
+    unsafe fn submit_async_compute(
+        &self,
+        graphics_queue: &super::Queue,
+        pipeline: &super::ComputePipeline,
+        layout: &super::PipelineLayout,
+        bind_groups: &[&super::BindGroup],
+        workgroups: [u32; 3],
+        wait_graphics: bool,
+        signal_graphics: bool,
+    ) -> Result<u64, crate::DeviceError> {
+        use core::sync::atomic::Ordering;
+        let ac = self.async_compute.as_ref().ok_or(crate::DeviceError::Unexpected)?;
+        let mut ring = ac.ring.lock();
+        let slot_idx = ring.cursor % ring.slots.len();
+        ring.cursor = ring.cursor.wrapping_add(1);
+        let slot = &mut ring.slots[slot_idx];
+
+        if slot.timeline_value > 0 {
+            let semaphores = [ac.timeline_semaphore];
+            let values = [slot.timeline_value];
+            let wait_info = vk::SemaphoreWaitInfo::default()
+                .semaphores(&semaphores)
+                .values(&values);
+            let wait_res = match self.shared.extension_fns.timeline_semaphore {
+                Some(super::ExtensionFn::Extension(ref ext)) => unsafe {
+                    ext.wait_semaphores(&wait_info, u64::MAX)
+                },
+                Some(super::ExtensionFn::Promoted) => unsafe {
+                    self.shared.raw.wait_semaphores(&wait_info, u64::MAX)
+                },
+                None => return Err(crate::DeviceError::Unexpected),
+            };
+            wait_res.map_err(super::map_host_device_oom_and_lost_err)?;
+        }
+
+        let cmd = slot.cmd_buf;
+        unsafe {
+            self.shared
+                .raw
+                .reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
+                .map_err(super::map_host_device_oom_err)?;
+            let begin = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            self.shared
+                .raw
+                .begin_command_buffer(cmd, &begin)
+                .map_err(super::map_host_device_oom_err)?;
+            self.shared
+                .raw
+                .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline.raw);
+            if !bind_groups.is_empty() {
+                let sets: Vec<vk::DescriptorSet> =
+                    bind_groups.iter().map(|bg| bg.set.raw()).collect();
+                self.shared.raw.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    layout.raw,
+                    0,
+                    &sets,
+                    &[],
+                );
+            }
+            self.shared
+                .raw
+                .cmd_dispatch(cmd, workgroups[0], workgroups[1], workgroups[2]);
+            let mem_barrier = vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                .dst_access_mask(
+                    vk::AccessFlags::SHADER_READ
+                        | vk::AccessFlags::SHADER_WRITE
+                        | vk::AccessFlags::INDIRECT_COMMAND_READ
+                        | vk::AccessFlags::MEMORY_READ,
+                );
+            self.shared.raw.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::DependencyFlags::empty(),
+                &[mem_barrier],
+                &[],
+                &[],
+            );
+            self.shared
+                .raw
+                .end_command_buffer(cmd)
+                .map_err(super::map_host_device_oom_err)?;
+        }
+
+        let mut wait_sems: Vec<vk::Semaphore> = Vec::new();
+        let mut wait_vals: Vec<u64> = Vec::new();
+        let mut wait_stages: Vec<vk::PipelineStageFlags> = Vec::new();
+        if wait_graphics {
+            let v_wait = ac.next_value.fetch_add(1, Ordering::AcqRel) + 1;
+            let sig_sems = [ac.timeline_semaphore];
+            let sig_vals = [v_wait];
+            let mut gfx_timeline =
+                vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&sig_vals);
+            let gfx_submit = vk::SubmitInfo::default()
+                .signal_semaphores(&sig_sems)
+                .push_next(&mut gfx_timeline);
+            unsafe {
+                self.shared
+                    .raw
+                    .queue_submit(graphics_queue.raw, &[gfx_submit], vk::Fence::null())
+                    .map_err(super::map_host_device_oom_and_lost_err)?;
+            }
+            wait_sems.push(ac.timeline_semaphore);
+            wait_vals.push(v_wait);
+            wait_stages.push(vk::PipelineStageFlags::COMPUTE_SHADER);
+        }
+
+        let v_done = ac.next_value.fetch_add(1, Ordering::AcqRel) + 1;
+        let sig_sems = [ac.timeline_semaphore];
+        let sig_vals = [v_done];
+        let cmds = [cmd];
+        let mut ac_timeline = vk::TimelineSemaphoreSubmitInfo::default()
+            .wait_semaphore_values(&wait_vals)
+            .signal_semaphore_values(&sig_vals);
+        let ac_submit = vk::SubmitInfo::default()
+            .wait_semaphores(&wait_sems)
+            .wait_dst_stage_mask(&wait_stages)
+            .command_buffers(&cmds)
+            .signal_semaphores(&sig_sems)
+            .push_next(&mut ac_timeline);
+        unsafe {
+            self.shared
+                .raw
+                .queue_submit(ac.queue, &[ac_submit], vk::Fence::null())
+                .map_err(super::map_host_device_oom_and_lost_err)?;
+        }
+        slot.timeline_value = v_done;
+
+        if signal_graphics {
+            graphics_queue.add_wait_semaphore(
+                ac.timeline_semaphore,
+                Some(v_done),
+                vk::PipelineStageFlags::ALL_COMMANDS,
+            );
+        }
+
+        Ok(v_done)
+    }
+
+    unsafe fn wait_async_compute_value(&self, value: u64) -> Result<(), crate::DeviceError> {
+        let Some(ac) = self.async_compute.as_ref() else {
+            return Ok(());
+        };
+        if value == 0 {
+            return Ok(());
+        }
+        let semaphores = [ac.timeline_semaphore];
+        let values = [value];
+        let wait_info = vk::SemaphoreWaitInfo::default()
+            .semaphores(&semaphores)
+            .values(&values);
+        let wait_res = match self.shared.extension_fns.timeline_semaphore {
+            Some(super::ExtensionFn::Extension(ref ext)) => unsafe {
+                ext.wait_semaphores(&wait_info, u64::MAX)
+            },
+            Some(super::ExtensionFn::Promoted) => unsafe {
+                self.shared.raw.wait_semaphores(&wait_info, u64::MAX)
+            },
+            None => return Err(crate::DeviceError::Unexpected),
+        };
+        wait_res.map_err(super::map_host_device_oom_and_lost_err)
     }
 
     unsafe fn map_buffer(

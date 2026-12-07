@@ -1375,6 +1375,14 @@ impl Buffer {
     pub fn usage(&self) -> wgt::BufferUsages {
         self.usage
     }
+
+    /// Returns the native GPU virtual address for this buffer if supported and not destroyed.
+    pub fn gpu_address(&self) -> Option<u64> {
+        let snatch_guard = self.device.snatchable_lock.read();
+        let raw = self.raw(&snatch_guard)?;
+        // SAFETY: `snatch_guard` guarantees the raw buffer is alive and owned by `self.device`.
+        unsafe { self.device.raw().buffer_gpu_address(raw) }
+    }
 }
 
 #[derive(Clone, Debug, Error)]

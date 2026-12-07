@@ -148,6 +148,25 @@ pub trait DeviceInterface: CommonTraits {
     fn adapter_info(&self) -> crate::AdapterInfo;
     fn queue(&self) -> DispatchQueue;
 
+    fn async_compute_queue_info(&self) -> Option<wgt::AsyncComputeQueueInfo> {
+        None
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn submit_async_compute(
+        &self,
+        _queue: &DispatchQueue,
+        _pipeline: &DispatchComputePipeline,
+        _bind_groups: &[&DispatchBindGroup],
+        _workgroups: [u32; 3],
+        _wait_graphics: bool,
+        _signal_graphics: bool,
+    ) -> Result<u64, alloc::string::String> {
+        Err(alloc::string::String::from("async compute not supported on this backend"))
+    }
+    fn wait_async_compute(&self, _timeline_value: u64) -> Result<(), alloc::string::String> {
+        Ok(())
+    }
+
     fn create_shader_module(
         &self,
         desc: crate::ShaderModuleDescriptor<'_>,
@@ -310,6 +329,10 @@ pub trait BufferInterface: CommonTraits {
     fn size(&self) -> crate::BufferAddress;
 
     fn usage(&self) -> crate::BufferUsages;
+
+    fn gpu_address(&self) -> Option<u64> {
+        None
+    }
 }
 pub trait TextureInterface: CommonTraits {
     fn create_view(&self, desc: &crate::TextureViewDescriptor<'_>) -> DispatchTextureView;

@@ -425,6 +425,7 @@ enum ExtensionFn<T> {
 struct DeviceExtensionFunctions {
     debug_utils: Option<ext::debug_utils::Device>,
     draw_indirect_count: Option<khr::draw_indirect_count::Device>,
+    buffer_device_address: Option<khr::buffer_device_address::Device>,
     timeline_semaphore: Option<ExtensionFn<khr::timeline_semaphore::Device>>,
     ray_tracing: Option<RayTracingDeviceExtensionFunctions>,
     ray_tracing_pipelines: Option<khr::ray_tracing_pipeline::Device>,
@@ -654,9 +655,29 @@ struct RenderPassKey {
     stencil_read_only: bool,
 }
 
+struct AsyncComputeSlot {
+    cmd_buf: vk::CommandBuffer,
+    timeline_value: u64,
+}
+
+struct AsyncComputeRing {
+    slots: [AsyncComputeSlot; 4],
+    cursor: usize,
+}
+
+struct AsyncComputeState {
+    queue: vk::Queue,
+    family_index: u32,
+    timeline_semaphore: vk::Semaphore,
+    next_value: core::sync::atomic::AtomicU64,
+    command_pool: vk::CommandPool,
+    ring: Mutex<AsyncComputeRing>,
+}
+
 struct DeviceShared {
     raw: ash::Device,
     family_index: u32,
+    async_compute_family_index: Option<u32>,
     queue_flags: vk::QueueFlags,
     queue_index: u32,
     raw_queue: vk::Queue,
@@ -721,13 +742,22 @@ pub struct Device {
     #[cfg(feature = "renderdoc")]
     render_doc: crate::auxil::renderdoc::RenderDoc,
     counters: Arc<wgt::HalCounters>,
+    async_compute: Option<AsyncComputeState>,
     // Struct members are dropped from first to last, put the Device last to ensure that
     // all resources that depends on it are destroyed before it like the mem_allocator
     shared: Arc<DeviceShared>,
 }
 
 impl Drop for Device {
-    fn drop(&mut self) {}
+    fn drop(&mut self) {
+        if let Some(ac) = self.async_compute.take() {
+            unsafe {
+                let _ = self.shared.raw.queue_wait_idle(ac.queue);
+                self.shared.raw.destroy_command_pool(ac.command_pool, None);
+                self.shared.raw.destroy_semaphore(ac.timeline_semaphore, None);
+            }
+        }
+    }
 }
 
 /// Semaphores for forcing queue submissions to run in order.

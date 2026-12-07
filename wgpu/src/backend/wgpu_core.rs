@@ -998,6 +998,33 @@ impl dispatch::DeviceInterface for CoreDevice {
         self.wgpu_device.adapter_info()
     }
 
+    fn async_compute_queue_info(&self) -> Option<wgt::AsyncComputeQueueInfo> {
+        self.wgpu_device.async_compute_queue_info()
+    }
+
+    fn submit_async_compute(
+        &self,
+        queue: &dispatch::DispatchQueue,
+        pipeline: &dispatch::DispatchComputePipeline,
+        bind_groups: &[&dispatch::DispatchBindGroup],
+        workgroups: [u32; 3],
+        wait_graphics: bool,
+        signal_graphics: bool,
+    ) -> Result<u64, alloc::string::String> {
+        let q = &queue.as_core().wgpu_queue;
+        let p = &pipeline.as_core().wgpu_compute_pipeline;
+        let bgs: alloc::vec::Vec<&Arc<wgc::binding_model::BindGroup>> = bind_groups
+            .iter()
+            .map(|bg| &bg.as_core().wgpu_bind_group)
+            .collect();
+        self.wgpu_device
+            .submit_async_compute(q, p, &bgs, workgroups, wait_graphics, signal_graphics)
+    }
+
+    fn wait_async_compute(&self, timeline_value: u64) -> Result<(), alloc::string::String> {
+        self.wgpu_device.wait_async_compute(timeline_value)
+    }
+
     fn queue(&self) -> dispatch::DispatchQueue {
         CoreQueue {
             wgpu_queue: self.wgpu_device.get_queue().expect("Queue should be set"),
@@ -1984,6 +2011,10 @@ impl dispatch::BufferInterface for CoreBuffer {
 
     fn usage(&self) -> crate::BufferUsages {
         self.wgpu_buffer.usage()
+    }
+
+    fn gpu_address(&self) -> Option<u64> {
+        self.wgpu_buffer.gpu_address()
     }
 }
 
