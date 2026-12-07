@@ -109,7 +109,10 @@ impl<'a> core::ops::Deref for AdapterContextLock<'a> {
 impl<'a> Drop for AdapterContextLock<'a> {
     fn drop(&mut self) {
         if let Some(wgl) = &self.inner.context {
-            wgl.unmake_current().unwrap()
+            // BUBBLE: jamais de panique dans un Drop (évite un abort 0xc0000409 au déchargement).
+            if let Err(err) = wgl.unmake_current() {
+                log::warn!("failed to unmake current WGL context on unlock: {err}");
+            }
         }
     }
 }
@@ -148,27 +151,63 @@ struct Inner {
     context: Option<WglContext>,
 }
 
-impl Drop for Inner {
-    fn drop(&mut self) {
-        struct CurrentGuard<'a>(&'a WglContext);
-        impl Drop for CurrentGuard<'_> {
-            fn drop(&mut self) {
-                self.0.unmake_current().unwrap();
+/// BUBBLE: n'exécute `drop_gl` que si le contexte WGL a pu être rendu courant (ou est externe).
+/// Sans contexte courant, détruire `glow::Context` violerait son contrat (appels GL dans `Drop`,
+/// notamment le désenregistrement du debug callback).
+fn drop_gl_if_current<E: core::fmt::Display>(
+    make_current: Option<impl FnOnce() -> Result<(), E>>,
+    unmake_current: impl FnOnce() -> Result<(), E>,
+    drop_gl: impl FnOnce(),
+) {
+    struct CurrentGuard<E: core::fmt::Display, F: FnOnce() -> Result<(), E>>(Option<F>);
+    impl<E: core::fmt::Display, F: FnOnce() -> Result<(), E>> Drop for CurrentGuard<E, F> {
+        fn drop(&mut self) {
+            if let Some(unmake) = self.0.take() {
+                // BUBBLE: jamais de panique dans un Drop (évite un abort 0xc0000409 au déchargement).
+                if let Err(err) = unmake() {
+                    log::warn!("failed to unmake current WGL context on drop: {err}");
+                }
             }
         }
+    }
 
+    let _guard = match make_current {
+        Some(make) => match make() {
+            Ok(()) => Some(CurrentGuard(Some(unmake_current))),
+            Err(err) => {
+                log::warn!(
+                    "failed to make WGL context current on drop; skipping glow::Context drop: {err}"
+                );
+                return;
+            }
+        },
+        None => None,
+    };
+    drop_gl();
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
         // Context must be current when dropped. See safety docs on
         // `glow::HasContext`.
         //
         // NOTE: This is only set to `None` by `Adapter::new_external` which
         // requires the context to be current when anything that may be holding
         // the `Arc<AdapterShared>` is dropped.
-        let _guard = self.context.as_ref().map(|wgl| {
-            wgl.make_current(self.device.dc).unwrap();
-            CurrentGuard(wgl)
+        let dc = self.device.dc;
+        let context = self.context.as_ref();
+        let make = context.map(|wgl| move || wgl.make_current(dc));
+        let unmake = move || match context {
+            Some(wgl) => wgl.unmake_current(),
+            None => Ok(()),
+        };
+        // SAFETY: `self.gl` n'est plus utilisé après `drop`, et `drop_gl_if_current` n'invoque la
+        // fermeture qu'avec un contexte GL courant (`make_current` réussi ou `Adapter::new_external`).
+        // Si `make_current` échoue, `self.gl` reste non détruit dans `ManuallyDrop` pour ne jamais
+        // appeler OpenGL sans contexte courant.
+        drop_gl_if_current(make, unmake, || unsafe {
+            ManuallyDrop::drop(&mut self.gl);
         });
-        // SAFETY: Field not used after this.
-        unsafe { ManuallyDrop::drop(&mut self.gl) };
     }
 }
 
@@ -386,8 +425,10 @@ fn create_instance_device() -> Result<InstanceDevice, crate::InstanceError> {
     let (setup_tx, setup_rx) = sync_channel(0);
 
     // We spawn a thread which owns the hidden window for this instance.
+    // BUBBLE: 2 Mio au lieu de 256 Kio : les pilotes OpenGL AMD (`atio6axx.dll`) chargés par
+    // `ChoosePixelFormat` / `SetPixelFormat` consomment plus de 256 Kio de pile (F11 #1079).
     thread::Builder::new()
-        .stack_size(256 * 1024)
+        .stack_size(2 * 1024 * 1024)
         .name("wgpu-hal WGL Instance Thread".to_owned())
         .spawn(move || {
             let setup = (|| {
@@ -971,4 +1012,79 @@ impl crate::Surface for Surface {
         })
     }
     unsafe fn discard_texture(&self, _texture: super::Texture) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::drop_gl_if_current;
+
+    #[test]
+    fn wgl_drop_skips_glow_context_drop_when_make_current_fails() {
+        let mut gl_dropped = false;
+        let mut unmade = false;
+
+        drop_gl_if_current(
+            Some(|| Err::<(), &str>("wglMakeCurrent failed")),
+            || {
+                unmade = true;
+                Ok(())
+            },
+            || {
+                gl_dropped = true;
+            },
+        );
+
+        assert!(
+            !gl_dropped,
+            "glow::Context must not drop without a current WGL context"
+        );
+        assert!(
+            !unmade,
+            "unmake_current must not run when make_current failed"
+        );
+    }
+
+    #[test]
+    fn wgl_drop_drops_glow_context_while_current_and_unmakes_afterwards() {
+        let events = core::cell::RefCell::new(alloc::vec::Vec::new());
+
+        drop_gl_if_current(
+            Some(|| {
+                events.borrow_mut().push("make_current");
+                Ok::<(), &'static str>(())
+            }),
+            || {
+                events.borrow_mut().push("unmake_current");
+                Ok(())
+            },
+            || {
+                events.borrow_mut().push("drop_gl");
+            },
+        );
+
+        assert_eq!(
+            events.into_inner(),
+            ["make_current", "drop_gl", "unmake_current"]
+        );
+    }
+
+    #[test]
+    fn wgl_drop_drops_external_context_without_make_or_unmake() {
+        let mut gl_dropped = false;
+        let mut unmade = false;
+
+        drop_gl_if_current::<&'static str>(
+            None::<fn() -> Result<(), &'static str>>,
+            || {
+                unmade = true;
+                Ok(())
+            },
+            || {
+                gl_dropped = true;
+            },
+        );
+
+        assert!(gl_dropped);
+        assert!(!unmade);
+    }
 }

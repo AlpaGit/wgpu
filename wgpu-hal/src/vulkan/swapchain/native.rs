@@ -262,6 +262,16 @@ impl Surface for NativeSurface {
         let raw = match result {
             Ok(swapchain) => swapchain,
             Err(error) => {
+                // BUBBLE: consigner le code Vulkan exact en cas d'échec de `vkCreateSwapchainKHR`
+                // (chemin froid uniquement, zéro coût sur le chemin sain ; F11 #842, #935).
+                log::warn!(
+                    "vkCreateSwapchainKHR failed: {error:?} (extent={}x{}, format={:?}, present_mode={:?}, min_image_count={})",
+                    info.image_extent.width,
+                    info.image_extent.height,
+                    info.image_format,
+                    info.present_mode,
+                    info.min_image_count,
+                );
                 return Err(match error {
                     vk::Result::ERROR_SURFACE_LOST_KHR
                     | vk::Result::ERROR_INITIALIZATION_FAILED => crate::SurfaceError::Lost,

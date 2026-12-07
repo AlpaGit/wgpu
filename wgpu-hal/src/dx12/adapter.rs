@@ -165,7 +165,15 @@ impl super::Adapter {
         backend_options: wgt::Dx12BackendOptions,
         telemetry: Option<crate::Telemetry>,
     ) -> Option<crate::ExposedAdapter<super::Api>> {
-        let desc = unsafe { adapter.GetDesc2() }.unwrap();
+        // BUBBLE: ne pas paniquer dans l'énumération si DXGI refuse la description ; consigner
+        // le HRESULT exact sur le chemin d'échec (F11 #1079).
+        let desc = match unsafe { adapter.GetDesc2() } {
+            Ok(desc) => desc,
+            Err(err) => {
+                log::warn!("DX12 expose: IDXGIAdapter::GetDesc2 failed: {err}");
+                return None;
+            }
+        };
         let driver_version = unsafe { adapter.CheckInterfaceSupport(&Dxgi::IDXGIDevice::IID) };
         let driver_version = driver_version
             .map(|driver_version| {
@@ -184,14 +192,51 @@ impl super::Adapter {
             profiling::scope!("ID3D12Device::create_device");
             device_factory.create_device(library, &adapter, Direct3D::D3D_FEATURE_LEVEL_11_0)
         };
-        if let Some(telemetry) = telemetry {
-            if let Err(err) = res {
+        if let Err(err) = res {
+            if let Some(telemetry) = telemetry {
                 (telemetry.d3d12_expose_adapter)(
                     &desc,
                     driver_version,
                     crate::D3D12ExposeAdapterResult::CreateDeviceError(err),
                 );
             }
+            // BUBBLE: consigner le HRESULT exact en cas d'échec de `D3D12CreateDevice` (chemin
+            // froid uniquement, zéro coût sur le chemin sain ; F11 #1079).
+            let device_name = auxil::dxgi::conv::map_adapter_name(desc.Description);
+            let luid = (u64::from(desc.AdapterLuid.HighPart.cast_unsigned()) << 32)
+                | u64::from(desc.AdapterLuid.LowPart);
+            match err {
+                super::CreateDeviceError::D3D12CreateDevice(hr) => {
+                    let win_err = windows::core::Error::from(hr);
+                    log::warn!(
+                        "D3D12CreateDevice failed for {:?} (vendor={:#06x}, device={:#06x}, luid={:x}): HRESULT {:#010x} ({win_err})",
+                        device_name,
+                        desc.VendorId,
+                        desc.DeviceId,
+                        luid,
+                        hr.0.cast_unsigned(),
+                    );
+                }
+                super::CreateDeviceError::GetProcAddress => {
+                    log::warn!(
+                        "D3D12CreateDevice failed for {:?} (vendor={:#06x}, device={:#06x}, luid={:x}): symbol D3D12CreateDevice not found in d3d12.dll",
+                        device_name,
+                        desc.VendorId,
+                        desc.DeviceId,
+                        luid,
+                    );
+                }
+                super::CreateDeviceError::RetDeviceIsNull => {
+                    log::warn!(
+                        "D3D12CreateDevice failed for {:?} (vendor={:#06x}, device={:#06x}, luid={:x}): returned null ID3D12Device",
+                        device_name,
+                        desc.VendorId,
+                        desc.DeviceId,
+                        luid,
+                    );
+                }
+            }
+            return None;
         }
         let device = res.ok()?;
 
@@ -210,14 +255,20 @@ impl super::Adapter {
             pFeatureLevelsRequested: d3d_feature_level.as_ptr().cast(),
             MaxSupportedFeatureLevel: Default::default(),
         };
-        unsafe {
+        if let Err(err) = unsafe {
             device.CheckFeatureSupport(
                 Direct3D12::D3D12_FEATURE_FEATURE_LEVELS,
                 <*mut _>::cast(&mut device_levels),
                 size_of_val(&device_levels) as u32,
             )
+        } {
+            let device_name = auxil::dxgi::conv::map_adapter_name(desc.Description);
+            log::warn!(
+                "DX12 expose: CheckFeatureSupport(FEATURE_LEVELS) failed for {:?}: {err}",
+                device_name,
+            );
+            return None;
         }
-        .unwrap();
         let max_feature_level = match device_levels.MaxSupportedFeatureLevel {
             Direct3D::D3D_FEATURE_LEVEL_11_0 => FeatureLevel::V11_0,
             Direct3D::D3D_FEATURE_LEVEL_11_1 => FeatureLevel::V11_1,
@@ -232,6 +283,12 @@ impl super::Adapter {
                         crate::D3D12ExposeAdapterResult::UnknownFeatureLevel(fl.0),
                     );
                 }
+                let device_name = auxil::dxgi::conv::map_adapter_name(desc.Description);
+                log::warn!(
+                    "DX12 expose: unsupported feature level {:#010x} for {:?}",
+                    fl.0.cast_unsigned(),
+                    device_name,
+                );
                 return None;
             }
         };
@@ -240,14 +297,19 @@ impl super::Adapter {
 
         let mut features_architecture = Direct3D12::D3D12_FEATURE_DATA_ARCHITECTURE::default();
 
-        unsafe {
+        if let Err(err) = unsafe {
             device.CheckFeatureSupport(
                 Direct3D12::D3D12_FEATURE_ARCHITECTURE,
                 <*mut _>::cast(&mut features_architecture),
                 size_of_val(&features_architecture) as u32,
             )
+        } {
+            log::warn!(
+                "DX12 expose: CheckFeatureSupport(ARCHITECTURE) failed for {:?}: {err}",
+                device_name,
+            );
+            return None;
         }
-        .unwrap();
 
         let mut features1 = Direct3D12::D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
         let hr = unsafe {
@@ -304,14 +366,19 @@ impl super::Adapter {
         };
 
         let mut options = Direct3D12::D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
-        unsafe {
+        if let Err(err) = unsafe {
             device.CheckFeatureSupport(
                 Direct3D12::D3D12_FEATURE_D3D12_OPTIONS,
                 <*mut _>::cast(&mut options),
                 size_of_val(&options) as u32,
             )
+        } {
+            log::warn!(
+                "DX12 expose: CheckFeatureSupport(D3D12_OPTIONS) failed for {:?}: {err}",
+                info.name,
+            );
+            return None;
         }
-        .unwrap();
 
         /// Resource Binding Tiers: https://learn.microsoft.com/en-us/windows/win32/direct3d12/hardware-support#limits-dependant-on-hardware
         #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -340,6 +407,10 @@ impl super::Adapter {
                     crate::D3D12ExposeAdapterResult::ResourceBindingTier2Requirement,
                 );
             }
+            log::warn!(
+                "DX12 expose: adapter {:?} rejected (Resource Binding Tier 1 < Tier 2)",
+                info.name,
+            );
             // We require Tier 2 or higher for the ability to make samplers bindless in all cases.
             return None;
         }
@@ -510,6 +581,10 @@ impl super::Adapter {
                             crate::D3D12ExposeAdapterResult::ShaderModel6Requirement,
                         );
                     }
+                    log::warn!(
+                        "DX12 expose: adapter {:?} rejected (Shader Model 5.1 < 6.0 required by DXC)",
+                        info.name,
+                    );
                     // don't expose this adapter if it doesn't support DXIL
                     return None;
                 }

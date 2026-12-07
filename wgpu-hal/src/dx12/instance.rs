@@ -172,3 +172,46 @@ impl crate::Instance for super::Instance {
             .collect()
     }
 }
+
+impl super::Instance {
+    /// BUBBLE: l'adaptateur de ce LUID DXGI seul, tel que `enumerate_adapters` l'exposerait,
+    /// sans ouvrir d'`ID3D12Device` sur les autres : `expose` en crée un par adaptateur pour lire
+    /// ses capacités, et leur libération pendant l'ouverture de la fenêtre a bloqué ou fait
+    /// planter des pilotes NVIDIA (F11 #789, dump du 28/11). Seule la première entrée DXGI de ce
+    /// LUID s'ouvre : un jumeau du même LUID reste fermé. `None` si DXGI ne rend plus ce LUID,
+    /// si l'énumération l'écarte (Haswell, faux WARP intégré), si son device ne se crée pas, ou
+    /// si `expose` le refuse après l'avoir créé (Resource Binding Tier 1) : ce device-là est
+    /// alors libéré avant le retour, sur le fil de l'appelant.
+    pub fn expose_adapter(
+        &self,
+        luid: Foundation::LUID,
+    ) -> Option<crate::ExposedAdapter<super::Api>> {
+        let Some(raw) = auxil::dxgi::factory::enumerate_adapters(self.factory.clone())
+            .into_iter()
+            .find(|adapter| {
+                unsafe { adapter.GetDesc2() }.is_ok_and(|desc| {
+                    desc.AdapterLuid.LowPart == luid.LowPart
+                        && desc.AdapterLuid.HighPart == luid.HighPart
+                })
+            })
+        else {
+            log::warn!(
+                "DX12 expose_adapter: LUID {:x}:{:x} not found in DXGI enumeration",
+                luid.HighPart.cast_unsigned(),
+                luid.LowPart,
+            );
+            return None;
+        };
+        super::Adapter::expose(
+            raw,
+            &self.library,
+            &self.device_factory,
+            &self.dcomp_lib,
+            self.flags,
+            self.memory_budget_thresholds,
+            self.compiler_container.clone(),
+            self.options.clone(),
+            self.telemetry,
+        )
+    }
+}
