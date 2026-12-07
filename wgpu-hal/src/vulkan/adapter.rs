@@ -3311,10 +3311,22 @@ impl super::Adapter {
                     let bufs = unsafe { raw_device.allocate_command_buffers(&alloc_info) }.ok();
                     if let Some(bufs) = bufs.filter(|b| b.len() == 4) {
                         let slots = [
-                            super::AsyncComputeSlot { cmd_buf: bufs[0], timeline_value: 0 },
-                            super::AsyncComputeSlot { cmd_buf: bufs[1], timeline_value: 0 },
-                            super::AsyncComputeSlot { cmd_buf: bufs[2], timeline_value: 0 },
-                            super::AsyncComputeSlot { cmd_buf: bufs[3], timeline_value: 0 },
+                            super::AsyncComputeSlot {
+                                cmd_buf: bufs[0],
+                                timeline_value: 0,
+                            },
+                            super::AsyncComputeSlot {
+                                cmd_buf: bufs[1],
+                                timeline_value: 0,
+                            },
+                            super::AsyncComputeSlot {
+                                cmd_buf: bufs[2],
+                                timeline_value: 0,
+                            },
+                            super::AsyncComputeSlot {
+                                cmd_buf: bufs[3],
+                                timeline_value: 0,
+                            },
                         ];
                         Some(super::AsyncComputeState {
                             queue: ac_queue,

@@ -493,7 +493,10 @@ impl Device {
         let raw_layout = layout.raw().map_err(|e| alloc::format!("{e}"))?;
         let mut raw_bgs: Vec<&dyn hal::DynBindGroup> = Vec::with_capacity(bind_groups.len());
         for bg in bind_groups {
-            raw_bgs.push(bg.try_raw(&snatch_guard).map_err(|e| alloc::format!("{e}"))?);
+            raw_bgs.push(
+                bg.try_raw(&snatch_guard)
+                    .map_err(|e| alloc::format!("{e}"))?,
+            );
         }
         // SAFETY: All resources are kept alive by their Arc handles and verified valid under `snatch_guard`.
         unsafe {

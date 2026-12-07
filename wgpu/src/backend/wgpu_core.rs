@@ -1017,8 +1017,14 @@ impl dispatch::DeviceInterface for CoreDevice {
             .iter()
             .map(|bg| &bg.as_core().wgpu_bind_group)
             .collect();
-        self.wgpu_device
-            .submit_async_compute(q, p, &bgs, workgroups, wait_graphics, signal_graphics)
+        self.wgpu_device.submit_async_compute(
+            q,
+            p,
+            &bgs,
+            workgroups,
+            wait_graphics,
+            signal_graphics,
+        )
     }
 
     fn wait_async_compute(&self, timeline_value: u64) -> Result<(), alloc::string::String> {

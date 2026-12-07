@@ -1077,9 +1077,7 @@ impl crate::Device for super::Device {
             .async_compute_family_index
             .filter(|&cf| cf != self.shared.family_index)
             .map(|cf| [self.shared.family_index, cf]);
-        let mut vk_info = vk::BufferCreateInfo::default()
-            .size(desc.size)
-            .usage(usage);
+        let mut vk_info = vk::BufferCreateInfo::default().size(desc.size).usage(usage);
         vk_info = if let Some(ref families) = concurrent_families {
             vk_info
                 .sharing_mode(vk::SharingMode::CONCURRENT)
@@ -1222,10 +1220,12 @@ impl crate::Device for super::Device {
     }
 
     fn async_compute_queue_info(&self) -> Option<wgt::AsyncComputeQueueInfo> {
-        self.async_compute.as_ref().map(|ac| wgt::AsyncComputeQueueInfo {
-            dedicated: true,
-            family_index: ac.family_index,
-        })
+        self.async_compute
+            .as_ref()
+            .map(|ac| wgt::AsyncComputeQueueInfo {
+                dedicated: true,
+                family_index: ac.family_index,
+            })
     }
 
     unsafe fn submit_async_compute(
@@ -1239,7 +1239,10 @@ impl crate::Device for super::Device {
         signal_graphics: bool,
     ) -> Result<u64, crate::DeviceError> {
         use core::sync::atomic::Ordering;
-        let ac = self.async_compute.as_ref().ok_or(crate::DeviceError::Unexpected)?;
+        let ac = self
+            .async_compute
+            .as_ref()
+            .ok_or(crate::DeviceError::Unexpected)?;
         let mut ring = ac.ring.lock();
         let slot_idx = ring.cursor % ring.slots.len();
         ring.cursor = ring.cursor.wrapping_add(1);

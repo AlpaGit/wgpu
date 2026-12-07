@@ -252,10 +252,9 @@ impl super::Device {
 
         let mut slots_vec = Vec::with_capacity(4);
         for _ in 0..4 {
-            let allocator: Direct3D12::ID3D12CommandAllocator = unsafe {
-                raw.CreateCommandAllocator(Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE)
-            }
-            .ok()?;
+            let allocator: Direct3D12::ID3D12CommandAllocator =
+                unsafe { raw.CreateCommandAllocator(Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE) }
+                    .ok()?;
             let list: Direct3D12::ID3D12GraphicsCommandList = unsafe {
                 raw.CreateCommandList(
                     0,
@@ -628,10 +627,12 @@ impl crate::Device for super::Device {
     }
 
     fn async_compute_queue_info(&self) -> Option<wgt::AsyncComputeQueueInfo> {
-        self.async_compute.as_ref().map(|_| wgt::AsyncComputeQueueInfo {
-            dedicated: true,
-            family_index: Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE.0 as u32,
-        })
+        self.async_compute
+            .as_ref()
+            .map(|_| wgt::AsyncComputeQueueInfo {
+                dedicated: true,
+                family_index: Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE.0 as u32,
+            })
     }
 
     unsafe fn submit_async_compute(
@@ -645,7 +646,10 @@ impl crate::Device for super::Device {
         signal_graphics: bool,
     ) -> Result<u64, crate::DeviceError> {
         use core::sync::atomic::Ordering;
-        let ac = self.async_compute.as_ref().ok_or(crate::DeviceError::Unexpected)?;
+        let ac = self
+            .async_compute
+            .as_ref()
+            .ok_or(crate::DeviceError::Unexpected)?;
         let mut ring = ac.ring.lock();
         let slot_idx = ring.cursor % ring.slots.len();
         ring.cursor = ring.cursor.wrapping_add(1);
@@ -718,7 +722,9 @@ impl crate::Device for super::Device {
                 },
             };
             slot.list.ResourceBarrier(&[uav_barrier]);
-            slot.list.Close().into_device_result("Async compute list close")?;
+            slot.list
+                .Close()
+                .into_device_result("Async compute list close")?;
         }
 
         if wait_graphics {

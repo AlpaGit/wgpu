@@ -754,7 +754,9 @@ impl Drop for Device {
             unsafe {
                 let _ = self.shared.raw.queue_wait_idle(ac.queue);
                 self.shared.raw.destroy_command_pool(ac.command_pool, None);
-                self.shared.raw.destroy_semaphore(ac.timeline_semaphore, None);
+                self.shared
+                    .raw
+                    .destroy_semaphore(ac.timeline_semaphore, None);
             }
         }
     }

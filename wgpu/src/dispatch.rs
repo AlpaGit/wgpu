@@ -161,7 +161,9 @@ pub trait DeviceInterface: CommonTraits {
         _wait_graphics: bool,
         _signal_graphics: bool,
     ) -> Result<u64, alloc::string::String> {
-        Err(alloc::string::String::from("async compute not supported on this backend"))
+        Err(alloc::string::String::from(
+            "async compute not supported on this backend",
+        ))
     }
     fn wait_async_compute(&self, _timeline_value: u64) -> Result<(), alloc::string::String> {
         Ok(())

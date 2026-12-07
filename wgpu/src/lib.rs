@@ -95,11 +95,11 @@ pub use backend::custom;
 
 pub use api::*;
 pub use wgt::{
-    AdapterInfo, AddressMode, AllocatorReport, AstcBlock, AstcChannel, Backend, BackendOptions,
-    Backends, BindGroupLayoutEntry, BindingType, BlendComponent, BlendFactor, BlendOperation,
-    BlendState, BufferAddress, BufferBindingType, BufferSize, BufferTextureCopyInfo,
-    BufferTransition, BufferUsages, BufferUses, Color, ColorTargetState, ColorWrites,
-    CommandBufferDescriptor, CompareFunction, ComponentSwizzle, CompositeAlphaMode,
+    AdapterInfo, AddressMode, AllocatorReport, AstcBlock, AstcChannel, AsyncComputeQueueInfo,
+    Backend, BackendOptions, Backends, BindGroupLayoutEntry, BindingType, BlendComponent,
+    BlendFactor, BlendOperation, BlendState, BufferAddress, BufferBindingType, BufferSize,
+    BufferTextureCopyInfo, BufferTransition, BufferUsages, BufferUses, Color, ColorTargetState,
+    ColorWrites, CommandBufferDescriptor, CompareFunction, ComponentSwizzle, CompositeAlphaMode,
     CooperativeMatrixProperties, CooperativeScalarType, CopyExternalImageDestInfo, CoreCounters,
     DepthBiasState, DepthStencilState, DeviceLostReason, DeviceType, DisplayChromaticity,
     DisplayCoarseRange, DisplayGamut, DisplayHdrInfo, DisplayHeadroom, DisplayLuminance,
@@ -110,7 +110,6 @@ pub use wgt::{
     GlBackendOptions, GlDebugFns, GlFenceBehavior, Gles3MinorVersion, HalCounters,
     ImageSubresourceRange, IndexFormat, InstanceDescriptor, InstanceFlags, InternalCounters,
     Limits, LoadOpDontCare, MapMode, MemoryBudgetThresholds, MemoryHints, MipmapFilterMode,
-    AsyncComputeQueueInfo,
     MultisampleState, NoopBackendOptions, Origin2d, Origin3d, PassthroughShaderEntryPoint,
     PipelineStatisticsTypes, PollError, PollStatus, PolygonMode, PowerPreference,
     PredefinedColorSpace, PresentMode, PresentationTimestamp, PrimitiveState, PrimitiveTopology,
