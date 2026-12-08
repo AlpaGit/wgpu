@@ -49,6 +49,25 @@ fn handle_error_fatal(cause: impl Error + WasmNotSendSync + 'static, operation: 
     panic!("Error in {operation}: {f}", f = format_error(&cause));
 }
 
+#[cfg(dx12)]
+fn dx12_removed(device: &CoreDevice) -> bool {
+    // SAFETY: the guard keeps the DX12 device alive; GetDeviceRemovedReason only reads device
+    // status without modifying resources or blocking on the GPU.
+    unsafe {
+        device
+            .as_hal::<hal::api::Dx12>()
+            .is_some_and(|device| device.raw_device().GetDeviceRemovedReason().is_err())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn poll_returns_the_device_loss_detected_by_core() {
+    use wgc::device::{DeviceError, WaitIdleError};
+    let err = WaitIdleError::Device(DeviceError::Lost);
+    assert!(matches!(err.to_poll_error(), Some(crate::PollError::DeviceLost)));
+}
+
 impl ContextWgpuCore {
     pub unsafe fn from_hal_instance<A: hal::Api>(hal_instance: A::Instance) -> Self {
         Self(wgc::instance::Instance::from_hal_instance::<A>(
@@ -1742,7 +1761,19 @@ impl dispatch::DeviceInterface for CoreDevice {
     }
 
     fn poll(&self, poll_type: wgt::PollType<u64>) -> Result<crate::PollStatus, crate::PollError> {
-        match self.wgpu_device.poll(poll_type) {
+        let result = self.wgpu_device.poll(poll_type);
+        // DX12 returns UINT64_MAX for a fence on a removed device, which the HAL can mistake for
+        // a completed submission. Probe GetDeviceRemovedReason after a successful poll.
+        #[cfg(dx12)]
+        let result = if result.is_ok() && dx12_removed(self) {
+            Err(self
+                .wgpu_device
+                .handle_hal_error(hal::DeviceError::Lost)
+                .into())
+        } else {
+            result
+        };
+        match result {
             Ok(status) => Ok(status),
             Err(err) => {
                 if let Some(poll_error) = err.to_poll_error() {

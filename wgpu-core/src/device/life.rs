@@ -151,6 +151,9 @@ impl WaitIdleError {
             &WaitIdleError::WrongSubmissionIndex(a, b) => {
                 Some(wgt::PollError::WrongSubmissionIndex(a, b))
             }
+            WaitIdleError::Device(DeviceError::Lost | DeviceError::OutOfMemory) => {
+                Some(wgt::PollError::DeviceLost)
+            }
             _ => None,
         }
     }
