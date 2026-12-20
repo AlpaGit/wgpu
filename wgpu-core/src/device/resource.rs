@@ -1485,19 +1485,7 @@ impl Device {
                 let snatch_guard = self.snatchable_lock.read();
                 init_buffer_tail(&buffer, &snatch_guard)?;
             } else if let Some(queue) = self.get_queue() {
-                // Schedule tail init in pending writes
-                let snatch_guard = self.snatchable_lock.read();
-                let mut pending_writes = queue.pending_writes.lock();
-                self.trackers
-                    .lock()
-                    .buffers
-                    .insert_single(&buffer, wgt::BufferUses::COPY_DST);
-                pending_writes.clear_buffer(
-                    self,
-                    &buffer,
-                    tail_start..final_size,
-                    &snatch_guard,
-                )?;
+                queue.clear_buffer_tail(&buffer, tail_start..final_size)?;
                 return Ok(buffer);
             } else {
                 // Queue is gone, buffer will not be used.

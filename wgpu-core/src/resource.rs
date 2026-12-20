@@ -1242,7 +1242,14 @@ impl Buffer {
                         },
                     };
                     let mut pending_writes = queue.pending_writes.lock();
-                    let encoder = pending_writes.activate();
+                    let encoder = match pending_writes.activate() {
+                        Ok(encoder) => encoder,
+                        Err(e) => {
+                            drop((pending_writes, snatch_guard));
+                            device.handle_hal_error(e);
+                            return None;
+                        }
+                    };
                     unsafe {
                         encoder.transition_buffers(&[transition_dst]);
                         // Buffers allocate at least `COPY_BUFFER_ALIGNMENT` bytes, so

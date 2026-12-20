@@ -77,7 +77,9 @@ impl Queue {
         let mut pending_writes = PendingWrites::new(pending_encoder, instance_flags);
 
         let zero_buffer = device.zero_buffer.as_ref();
-        pending_writes.activate();
+        pending_writes
+            .activate()
+            .map_err(|e| device.handle_hal_error(e))?;
         unsafe {
             pending_writes
                 .command_encoder
@@ -146,7 +148,13 @@ impl Queue {
         if needs_clear {
             // After encoding the clear operation, we must not return without
             // adding the texture to `pending_writes`.
-            let encoder = pending_writes.activate();
+            let encoder = match pending_writes.activate() {
+                Ok(encoder) => encoder,
+                Err(e) => {
+                    drop((pending_writes, submission));
+                    return Err(device.handle_hal_error(e));
+                }
+            };
             let mut trackers = device.trackers.lock();
             crate::command::clear_texture(
                 texture,
@@ -207,7 +215,13 @@ impl Queue {
                 .map(|pt| pt.into_hal(raw_texture))
                 .collect();
 
-            let encoder = pending_writes.activate();
+            let encoder = match pending_writes.activate() {
+                Ok(encoder) => encoder,
+                Err(e) => {
+                    drop((pending_writes, submission));
+                    return Err(device.handle_hal_error(e));
+                }
+            };
             // SAFETY:
             // - The encoder is in the recording state after `activate()`
             // - The texture is kept alive by adding it to `PendingWrites` below
@@ -535,33 +549,43 @@ impl PendingWrites {
             .push((buffer.clone(), transition.usage));
         None
     }
+}
 
-    pub fn clear_buffer(
-        &mut self,
-        device: &Arc<Device>,
+impl Queue {
+    pub(super) fn clear_buffer_tail(
+        &self,
         buffer: &Arc<Buffer>,
         range: core::ops::Range<wgt::BufferAddress>,
-        snatch_guard: &SnatchGuard,
     ) -> Result<(), QueueWriteError> {
+        let device = &self.device;
+        let snatch_guard = device.snatchable_lock.read();
+        let mut pending_writes = self.pending_writes.lock();
+        let dst_raw = buffer.try_raw(&snatch_guard)?;
+        if let Err(e) = pending_writes.activate() {
+            drop((pending_writes, snatch_guard));
+            return Err(device.handle_hal_error(e).into());
+        }
         let transition = {
             let mut trackers = device.trackers.lock();
             trackers
                 .buffers
+                .insert_single(buffer, wgt::BufferUses::COPY_DST);
+            trackers
+                .buffers
                 .set_single(buffer, wgt::BufferUses::COPY_DST)
         };
-        let inline_transition = self.hoist_buffer_barrier(buffer, transition);
+        let inline_transition = pending_writes.hoist_buffer_barrier(buffer, transition);
 
-        let dst_raw = buffer.try_raw(snatch_guard)?;
-
-        let encoder = self.activate();
+        let encoder = pending_writes.command_encoder.as_mut();
+        // SAFETY: activation succeeded and the buffer stays alive until submission.
         unsafe {
             if let Some(transition) = inline_transition {
-                encoder.transition_buffers(&[transition.into_hal(buffer, snatch_guard)]);
+                encoder.transition_buffers(&[transition.into_hal(buffer, &snatch_guard)]);
             }
             encoder.clear_buffer(dst_raw, range.clone());
         }
 
-        self.insert_buffer(buffer);
+        pending_writes.insert_buffer(buffer);
 
         // Ensure the overwritten bytes are marked as initialized so
         // they don't need to be nulled prior to mapping or binding.
@@ -569,7 +593,9 @@ impl PendingWrites {
 
         Ok(())
     }
+}
 
+impl PendingWrites {
     /// Record every transition this batch of writes needs as a single barrier,
     /// into a command buffer placed ahead of the one holding the batch's
     /// copies.
@@ -670,19 +696,19 @@ impl PendingWrites {
         }
     }
 
-    pub fn activate(&mut self) -> &mut dyn hal::DynCommandEncoder {
+    /// Release the queue and resource locks before reporting a failure to the device.
+    pub fn activate(&mut self) -> Result<&mut dyn hal::DynCommandEncoder, hal::DeviceError> {
         if !self.is_recording {
+            // SAFETY: the encoder is closed until begin_encoding succeeds.
             unsafe {
-                self.command_encoder
-                    .begin_encoding(hal_label(
-                        Some("(wgpu internal) PendingWrites"),
-                        self.instance_flags,
-                    ))
-                    .unwrap();
+                self.command_encoder.begin_encoding(hal_label(
+                    Some("(wgpu internal) PendingWrites"),
+                    self.instance_flags,
+                ))?;
             }
             self.is_recording = true;
         }
-        self.command_encoder.as_mut()
+        Ok(self.command_encoder.as_mut())
     }
 }
 
@@ -908,9 +934,6 @@ impl Queue {
             return Ok(());
         };
 
-        // Platform validation requires that the staging buffer always be
-        // freed, even if an error occurs. All paths from here must call
-        // `device.pending_writes.consume`.
         let mut staging_buffer = StagingBuffer::new(&self.device, data_size)?;
 
         let staging_buffer = {
@@ -919,20 +942,7 @@ impl Queue {
             staging_buffer.flush()
         };
 
-        let snatch_guard = self.device.snatchable_lock.read();
-        let mut pending_writes = self.pending_writes.lock();
-
-        let result = self.write_staging_buffer_impl(
-            &snatch_guard,
-            &mut pending_writes,
-            &staging_buffer,
-            buffer,
-            buffer_offset,
-        );
-
-        pending_writes.consume(staging_buffer);
-
-        result
+        self.write_staging_buffer_impl(staging_buffer, buffer, buffer_offset)
     }
 
     pub fn write_buffer(
@@ -973,30 +983,7 @@ impl Queue {
         buffer.check_is_valid()?;
         self.device.check_is_valid()?;
 
-        // At this point, we have taken ownership of the staging_buffer from the
-        // user. Platform validation requires that the staging buffer always
-        // be freed, even if an error occurs. All paths from here must call
-        // `device.pending_writes.consume`.
-        let staging_buffer = staging_buffer.flush();
-
-        let snatch_guard = self.device.snatchable_lock.read();
-        let mut pending_writes = self.pending_writes.lock();
-
-        let result = self.write_staging_buffer_impl(
-            &snatch_guard,
-            &mut pending_writes,
-            &staging_buffer,
-            buffer,
-            buffer_offset,
-        );
-
-        drop(snatch_guard);
-
-        pending_writes.consume(staging_buffer);
-
-        drop(pending_writes);
-
-        result
+        self.write_staging_buffer_impl(staging_buffer.flush(), buffer, buffer_offset)
     }
 
     pub fn validate_write_buffer(
@@ -1053,13 +1040,22 @@ impl Queue {
 
     fn write_staging_buffer_impl(
         &self,
-        snatch_guard: &SnatchGuard,
-        pending_writes: &mut PendingWrites,
-        staging_buffer: &FlushedStagingBuffer,
+        staging_buffer: FlushedStagingBuffer,
         buffer: Arc<Buffer>,
         buffer_offset: u64,
     ) -> Result<(), QueueWriteError> {
+        let snatch_guard = self.device.snatchable_lock.read();
+        let mut pending_writes = self.pending_writes.lock();
         self.device.check_is_valid()?;
+
+        // Until we record the copy, dropping the staging buffer frees it on any error.
+        let dst_raw = buffer.try_raw(&snatch_guard)?;
+        self.same_device_as(buffer.as_ref())?;
+        self.validate_write_buffer_impl(&buffer, buffer_offset, staging_buffer.size.into())?;
+        if let Err(e) = pending_writes.activate() {
+            drop((pending_writes, snatch_guard));
+            return Err(self.device.handle_hal_error(e).into());
+        }
 
         let transition = {
             let mut trackers = self.device.trackers.lock();
@@ -1068,24 +1064,19 @@ impl Queue {
                 .set_single(&buffer, wgt::BufferUses::COPY_DST)
         };
 
-        let dst_raw = buffer.try_raw(snatch_guard)?;
-
-        self.same_device_as(buffer.as_ref())?;
-
-        self.validate_write_buffer_impl(&buffer, buffer_offset, staging_buffer.size.into())?;
-
         let region = hal::BufferCopy {
             src_offset: 0,
             dst_offset: buffer_offset,
             size: staging_buffer.size,
         };
         // The staging buffer's own `MAP_WRITE` -> `COPY_SRC` transition is
-        // hoisted by `PendingWrites::consume`, which our caller invokes.
+        // hoisted by `PendingWrites::consume` below.
         let inline_transition = pending_writes.hoist_buffer_barrier(&buffer, transition);
-        let encoder = pending_writes.activate();
+        let encoder = pending_writes.command_encoder.as_mut();
+        // SAFETY: activation succeeded and both buffers are retained below.
         unsafe {
             if let Some(transition) = inline_transition {
-                encoder.transition_buffers(&[transition.into_hal(&buffer, snatch_guard)]);
+                encoder.transition_buffers(&[transition.into_hal(&buffer, &snatch_guard)]);
             }
             encoder.copy_buffer_to_buffer(staging_buffer.raw(), dst_raw, &[region]);
         }
@@ -1100,6 +1091,7 @@ impl Queue {
                 .write()
                 .drain(buffer_offset..(buffer_offset + staging_buffer.size.get()));
         }
+        pending_writes.consume(staging_buffer);
 
         Ok(())
     }
@@ -1193,7 +1185,13 @@ impl Queue {
         }
 
         let mut pending_writes = self.pending_writes.lock();
-        let encoder = pending_writes.activate();
+        let encoder = match pending_writes.activate() {
+            Ok(encoder) => encoder,
+            Err(e) => {
+                drop((pending_writes, snatch_guard));
+                return Err(self.device.handle_hal_error(e).into());
+            }
+        };
 
         // If the copy does not fully cover the layers, we need to initialize to
         // zero *first* as we don't keep track of partial texture layer inits.
@@ -1487,7 +1485,13 @@ impl Queue {
         }
 
         let mut pending_writes = self.pending_writes.lock();
-        let encoder = pending_writes.activate();
+        let encoder = match pending_writes.activate() {
+            Ok(encoder) => encoder,
+            Err(e) => {
+                drop((pending_writes, snatch_guard));
+                return Err(self.device.handle_hal_error(e).into());
+            }
+        };
 
         // If the copy does not fully cover the layers, we need to initialize to
         // zero *first* as we don't keep track of partial texture layer inits.
@@ -2201,7 +2205,13 @@ impl Queue {
 
         let mut command_indices_lock = device.command_indices.write();
         let mut pending_writes = self.pending_writes.lock();
-        let cmd_buf_raw = pending_writes.activate();
+        let cmd_buf_raw = match pending_writes.activate() {
+            Ok(encoder) => encoder,
+            Err(e) => {
+                drop((pending_writes, command_indices_lock, snatch_guard));
+                return Err(device.handle_hal_error(e).into());
+            }
+        };
 
         let raw = unsafe {
             device
