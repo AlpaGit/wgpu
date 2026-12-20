@@ -696,7 +696,10 @@ impl PendingWrites {
         }
     }
 
-    /// Release the queue and resource locks before reporting a failure to the device.
+    /// Return the recording encoder, starting a batch if needed.
+    /// On failure, return the HAL error without marking the batch as recording.
+    /// Callers must release queue and resource locks before passing the error
+    /// to `Device::handle_hal_error`, which may invoke the device loss callback.
     pub fn activate(&mut self) -> Result<&mut dyn hal::DynCommandEncoder, hal::DeviceError> {
         if !self.is_recording {
             // SAFETY: the encoder is closed until begin_encoding succeeds.
